@@ -82,9 +82,12 @@ def init_cmx():
     """
     from .key import key_group
     from .vm import vm_group
+    # Import the new chameleon command group
+    from .chameleon import chameleon_group
     # Register the groups. ``container`` is omitted to prevent circular imports.
     cmx.add_command(vm_group, name="vm")
     cmx.add_command(key_group, name="key")
+    cmx.add_command(chameleon_group, name="chameleon")
 
 
 # NOTE: Previously the command groups were eagerly initialised on module import.
