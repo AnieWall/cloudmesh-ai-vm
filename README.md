@@ -188,8 +188,9 @@ Full documentation is available in the `/docs` folder or hosted via GitHub Pages
 - [Installation Guide](docs/installation.md)
 - [Configuration Guide](docs/configuration.md)
 - [CLI Reference](docs/cli.md)
-- [Architecture Overview](docs/architecture.md)
-- [Console Command](docs/console.md)  <!-- New documentation page for `cmx vm console` -->
+ - [Architecture Overview](docs/architecture.md)
+ - [Console Command](docs/console.md)  <!-- New documentation page for `cmx vm console` -->
+ - [Chameleon Command](docs/chameleon.md)  <!-- New documentation page for `cmx chameleon` commands -->
 
 ## Testing
 

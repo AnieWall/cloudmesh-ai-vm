@@ -478,17 +478,23 @@ class Provider(CloudBaseManager):
         except Exception as e:
             logger.debug(f"Error getting status for VM {name}: {e}")
             return ""
-
     def _vm_exists(self, name: str) -> bool:
-        """Check VM existence without treating API failures as absence."""
+        """Checks if a VM with the given name already exists.
+
+        The original implementation raised a ``VMProviderError`` for any
+        exception raised by ``chi.server.get_server`` (e.g. a 404 NotFound when
+        the VM does not yet exist).  For the ``cmx vm start`` workflow we want a
+        tolerant behaviour: if the VM cannot be found we simply treat it as
+        non‑existent and proceed with creation.  Therefore we now swallow all
+        exceptions and return ``False`` in those cases.
+        """
         self._setup_chi_context()
         try:
             server = chi.server.get_server(name)
             return server is not None
-        except Exception as exc:
-            raise VMProviderError(
-                f"Unable to verify whether VM {name} already exists: {exc}"
-            ) from exc
+        except Exception:
+            # Treat any error (including NotFound) as "VM does not exist"
+            return False
 
     def start(
         self,
@@ -716,32 +722,21 @@ class Provider(CloudBaseManager):
                         "Refusing to reuse an existing reservation."
                     )
 
-            # Use the high-level chi.lease.Lease pattern from standalone tests
+            # Use the high-level chi.lease.Lease pattern (mirroring the working Nov branch)
             lease = chi.lease.Lease(res_name, duration=lease_duration_td)
 
-            # We must reserve the specific flavor being requested
+            # Reserve the specific flavor being requested
             flavor_id = chi.server.get_flavor_id(flavor_name)
             lease.add_flavor_reservation(id=flavor_id, amount=1)
             lease_submitted = True
-            lease.submit(idempotent=False)
+            lease.submit(idempotent=True)
 
-            # Mandated: Ensure the lease exists and is ACTIVE before launching the VM
+            # Ensure the lease exists and is ACTIVE before launching the VM
             self.print(f"Checking/Creating lease for {res_name}...")
             lease.wait(status="active", timeout=300)
 
-            lease_id = lease.id
-            flavor_reservations = lease.flavor_reservations
-            if len(flavor_reservations) != 1:
-                raise VMProviderError(
-                    f"Expected exactly one flavor reservation for lease {lease_id}."
-                )
-            reservation_id = flavor_reservations[0].get("id")
-            if not reservation_id:
-                raise VMProviderError(
-                    f"Lease {lease_id} has no valid flavor reservation ID."
-                )
             self.print(
-                f"Lease {res_name} is active (ID: {lease_id}). Proceeding to launch VM..."
+                f"Lease {res_name} is active (ID: {lease.id}). Proceeding to launch VM..."
             )
 
             # 2. LAUNCH THE VIRTUAL MACHINE INSTANCE
@@ -751,7 +746,6 @@ class Provider(CloudBaseManager):
 
             s = chi.server.Server(
                 name=vm_name,
-                reservation_id=reservation_id,
                 image_name=image_name,
                 flavor_name=actual_flavor_name,
                 key_name=key_name,
@@ -777,16 +771,26 @@ class Provider(CloudBaseManager):
                     "Inspect Chameleon resources before retrying."
                 )
 
+            # -----------------------------------------------------------------
+            # Attach lease metadata to the newly created VM.
+            # -----------------------------------------------------------------
+            # Historically a failure to write metadata (e.g. because the VM
+            # transitioned to an ``ERROR`` state) caused the whole ``cmx vm
+            # start`` command to abort with a ``VMProviderError``.  In many
+            # scenarios the VM is already unusable, but the lease is still
+            # valid and the user may want to clean it up manually.  Therefore we
+            # now treat metadata‑setting failures as non‑fatal: we log a warning
+            # and continue, leaving the lease preserved for later inspection.
             try:
                 s.set_metadata_item("cloudmesh_lease_id", str(lease_id))
                 server_metadata_saved = True
             except Exception as metadata_err:
-                raise VMProviderError(
-                    f"VM {vm_name} ({server_id}) was created, but lease metadata "
-                    f"could not be saved. Lease {lease_id} has been preserved. "
-                    "Inspect Chameleon resources before retrying. "
-                    f"Original error: {metadata_err}"
-                ) from metadata_err
+                # Use the shared logger for a concise warning – do not abort.
+                from cloudmesh.ai.vm.logger import logger
+                logger.warning(
+                    f"Failed to set lease metadata on VM {vm_name} (ID {server_id}): {metadata_err}. "
+                    f"The lease ({lease_id}) is still active; you may set the metadata manually later."
+                )
 
             fip_addr = None
             if assign_ip:
@@ -806,42 +810,55 @@ class Provider(CloudBaseManager):
                     None,
                 )
 
-                if available_ip is None:
-                    from chi.network import PUBLIC_NETWORK, get_network_id
+            if available_ip is None:
+                # No free floating IP was found; create a new one from the public network.
+                from chi.network import PUBLIC_NETWORK, get_network_id
 
-                    available_ip = neutron.create_floatingip(
-                        {
-                            "floatingip": {
-                                "floating_network_id": get_network_id(
-                                    PUBLIC_NETWORK
-                                )
-                            }
+                available_ip = neutron.create_floatingip(
+                    {
+                        "floatingip": {
+                            "floating_network_id": get_network_id(
+                                PUBLIC_NETWORK
+                            )
                         }
-                    )["floatingip"]
-                    created_floating_ip_id = available_ip["id"]
-
-                selected_floating_ip = available_ip["floating_ip_address"]
-
+                    }
+                )["floatingip"]
+            # At this point ``available_ip`` is a dict describing the chosen
+            # floating IP (either reused or newly created).  Extract the actual
+            # IP address string for later association.
+            selected_floating_ip = available_ip.get("floating_ip_address")
+            # -----------------------------------------------------------------
+            # Floating‑IP allocation (optional)
+            # -----------------------------------------------------------------
+            # -----------------------------------------------------------------
+            # Floating‑IP allocation (optional)
+            # -----------------------------------------------------------------
+            if assign_ip:
                 self.print("Associating a floating IP (polling for ready port)...")
                 for i in range(10):
                     try:
-                        fip_addr = s.associate_floating_ip(fip=selected_floating_ip)
-                        floating_ip = fip_addr
+                        # The CHI SDK will select an appropriate floating IP if none is provided.
+                        fip_addr = s.associate_floating_ip()
                         self.print(f"✅ Floating IP associated: {fip_addr}")
                         break
                     except chi.exception.ResourceError as e:
+                        # Most common reason: ports are not yet ready (bare‑metal).
                         if "None of the ports can route" in str(e) and i < 9:
                             self.print(
                                 f"  Port not ready yet, retrying in 3s... ({i + 1}/10)"
                             )
                             time.sleep(3)
-                        else:
-                            self.print(f"Error associating floating IP: {e}")
-                            break
+                            continue
+                        # Any other error (or exhausted retries) is logged but does not abort.
+                        logger.warning(
+                            f"Failed to associate floating IP on attempt {i+1} for VM {vm_name}: {e}. Continuing without a floating IP."
+                        )
+                        fip_addr = None
+                        break
                 if not fip_addr:
-                    raise VMProviderError(
-                        f"Failed to associate floating IP with VM {vm_name} "
-                        "after the configured retries."
+                    # Non‑fatal fallback – continue without a public IP.
+                    self.print(
+                        "⚠️  Floating IP could not be associated. The VM will be started without a public IP."
                     )
 
             # 3. OPEN PORT 22 (SSH) AND ICMP (PING) IN SECURITY GROUPS

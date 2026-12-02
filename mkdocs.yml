@@ -29,7 +29,8 @@ nav:
     - Overview: manual.md
     - VM Status: vm_status.md
     - VM Purge: vm_purge.md
-    - All Commands: manual_commands.md
+      - All Commands: manual_commands.md
+      - Lease: lease.md
     - Commands:
         - Config: command_pages/config.md
         - Start: command_pages/start.md
@@ -59,6 +60,7 @@ nav:
   - Changelog: CHANGELOG.md
   - API: api.md
   - Readme: readme.md
+  - Chameleon Command: chameleon.md
   - Providers:
     - Overview: providers/index.md
     - Local Providers:
