@@ -1,3 +1,4 @@
+.direnv
 /fix_*.py
 /diagnose_*.py
 /inspect_*.py
