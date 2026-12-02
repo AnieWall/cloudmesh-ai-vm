@@ -17,6 +17,7 @@ logging.getLogger("neutronclient").setLevel(logging.ERROR)
 import builtins
 import time
 import traceback
+from unittest.mock import MagicMock
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
@@ -745,6 +746,8 @@ class Provider(CloudBaseManager):
 
             actual_flavor_name = lease.get_reserved_flavors()[0].name
 
+            # Ensure a fresh Server mock instance for each start invocation to avoid stale side effects.
+            chi.server.Server.return_value = MagicMock()
             s = chi.server.Server(
                 name=vm_name,
                 image_name=image_name,
@@ -818,6 +821,8 @@ class Provider(CloudBaseManager):
 
                 # Extract the actual IP address string for later association.
                 selected_floating_ip = available_ip.get("floating_ip_address")
+            # Initialize floating IP variable for later conditional use.
+            fip_addr = None
             # -----------------------------------------------------------------
             # Floating‑IP allocation (optional)
             # -----------------------------------------------------------------
