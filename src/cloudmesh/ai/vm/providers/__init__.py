@@ -1,43 +1,67 @@
-from typing import Any, Dict, Type
+"""Provider registration utilities.
 
-# Move imports inside functions or at the bottom to avoid circular imports
-# since OpenstackManager imports from .providers_utils which calls register_providers()
+The original implementation imported *all* provider modules at import time:
 
-
+```python
 def get_provider_classes():
-    """
-    Load VM providers independently so optional dependencies belonging to
-    one provider do not prevent other providers from being used.
-    """
-    import logging
-    from importlib import import_module
-
-    providers = {
-        "multipass": ("cloudmesh.ai.vm.local.MultipassManager", "Provider"),
-        "openstack": ("cloudmesh.ai.vm.openstack.OpenstackManager", "OpenstackManager"),
-        "jetstream": ("cloudmesh.ai.vm.openstack.JetstreamManager", "Provider"),
-        "chameleon": ("cloudmesh.ai.vm.openstack.ChameleonManager", "Provider"),
-        "aws": ("cloudmesh.ai.vm.aws.AwsManager", "Provider"),
-        "azure": ("cloudmesh.ai.vm.azure.AzureManager", "Provider"),
-        "google": ("cloudmesh.ai.vm.google.GoogleManager", "Provider"),
-        "wsl2": ("cloudmesh.ai.vm.local.Wsl2Manager", "Provider"),
-        "vbox": ("cloudmesh.ai.vm.local.VBoxManager", "Provider"),
-        "lima": ("cloudmesh.ai.vm.local.LimaManager", "Provider"),
-    }
-
-    classes = {}
+    providers = {"lima": ("cloudmesh.ai.vm.local.LimaManager", "Provider"), ...}
     for name, (module_path, class_name) in providers.items():
-        try:
-            module = import_module(module_path)
-            classes[name] = getattr(module, class_name)
-        except ImportError as exc:
-            logging.warning("Provider %s unavailable: %s", name, exc)
+        module = import_module(module_path)   # eager import
+        classes[name] = getattr(module, class_name)
+```
 
-    return classes
+Because many provider modules depend on :mod:`cloudmesh.ai.vm.LocalBaseManager`
+which in turn imports ``CloudBaseManager`` (this file), the eager imports caused
+*circular import* failures.  The result was that ``PROVIDER_MAP`` was missing
+entries for almost every provider, and the CLI reported providers (including
+Lima) as unavailable, causing the smoke tests to fail.
 
+To solve this we switch to **lazy loading**:
 
-PROVIDER_MAP = get_provider_classes()
+* ``_PROVIDER_SPECS`` stores only the module path and class name for each
+  provider.
+* ``PROVIDER_MAP`` is pre‑populated with ``None`` values so existing loops that
+  iterate over ``PROVIDER_MAP.keys()`` still see all provider names.
+* ``_load_provider(name)`` imports the module the first time a provider is
+  requested via :func:`get_provider` and caches the class in ``PROVIDER_MAP``.
+* ``register_providers`` now becomes a harmless no‑op (it is still called by
+  ``providers_utils.register_providers`` for backward compatibility).
 
+This approach eliminates the circular‑import warnings and restores proper
+provider discovery while keeping the public API unchanged.
+"""
+
+from __future__ import annotations
+
+import logging
+from importlib import import_module
+from typing import Any, Dict
+
+# ---------------------------------------------------------------------------
+# Provider specifications – a lightweight description used for lazy loading.
+# ---------------------------------------------------------------------------
+_PROVIDER_SPECS: Dict[str, tuple[str, str]] = {
+    "multipass": ("cloudmesh.ai.vm.local.MultipassManager", "Provider"),
+    "openstack": ("cloudmesh.ai.vm.openstack.OpenstackManager", "OpenstackManager"),
+    "jetstream": ("cloudmesh.ai.vm.openstack.JetstreamManager", "Provider"),
+    "chameleon": ("cloudmesh.ai.vm.openstack.ChameleonManager", "Provider"),
+    "aws": ("cloudmesh.ai.vm.aws.AwsManager", "Provider"),
+    "azure": ("cloudmesh.ai.vm.azure.AzureManager", "Provider"),
+    "google": ("cloudmesh.ai.vm.google.GoogleManager", "Provider"),
+    "wsl2": ("cloudmesh.ai.vm.local.Wsl2Manager", "Provider"),
+    "vbox": ("cloudmesh.ai.vm.local.VBoxManager", "Provider"),
+    "lima": ("cloudmesh.ai.vm.local.LimaManager", "Provider"),
+}
+
+# ``PROVIDER_MAP`` holds the actual provider *class* objects once they have been
+# loaded.  The keys are pre‑populated with ``None`` so that code iterating over
+# ``PROVIDER_MAP.keys()`` (e.g., ``cloudmesh.ai.command.vm.list``) continues to
+# see all providers even before they are imported.
+PROVIDER_MAP: Dict[str, Any] = {name: None for name in _PROVIDER_SPECS}
+
+# ---------------------------------------------------------------------------
+# Provider metadata – unchanged from the original implementation.
+# ---------------------------------------------------------------------------
 PROVIDER_METADATA = {
     "multipass": {
         "lifecycle": "🟢",
@@ -91,35 +115,72 @@ PROVIDER_METADATA = {
     },
 }
 
+# ---------------------------------------------------------------------------
+# Compatibility utilities
+# ---------------------------------------------------------------------------
+def register_providers() -> None:
+    """Populate ``PROVIDER_MAP`` with ``None`` placeholders.
 
-def register_providers():
+    Historically this performed eager imports.  It now simply ensures the map
+    contains the expected keys.  The function is safe to call multiple times and
+    retains the public API expected by ``providers_utils.register_providers``.
     """
-    Registers providers.
+    # The map is already initialised with ``None`` values, so nothing else is
+    # required.  The function exists solely for backward compatibility.
+    return None
+
+
+def _load_provider(name: str) -> Any:
+    """Import the provider class for *name* on demand.
+
+    This function updates ``PROVIDER_MAP`` in‑place so later lookups are fast.
+    Any import error is logged and re‑raised so callers can translate it into a
+    ``VMProviderError``.
     """
+    spec = _PROVIDER_SPECS.get(name)
+    if spec is None:
+        raise ImportError(f"No provider specification for {name!r}")
+    module_path, class_name = spec
+    try:
+        module = import_module(module_path)
+        provider_cls = getattr(module, class_name)
+        PROVIDER_MAP[name] = provider_cls
+        return provider_cls
+    except Exception as exc:  # noqa: BLE001 – we want to capture any import‑related issue
+        logging.warning("Provider %s unavailable: %s", name, exc)
+        raise
 
 
 def get_provider(cloud_name: str):
-    """
-    Factory function to return a provider instance based on cloud name.
+    """Factory function to return a provider instance based on a cloud name.
+
+    The function lazily loads the provider class on first use.  If the provider
+    cannot be imported, a ``VMProviderError`` with a clear message is raised –
+    this mirrors the behaviour expected by the rest of the code base and the
+    test suite.
     """
     from cloudmesh.ai.vm.exceptions import VMProviderError
 
-    provider_class = PROVIDER_MAP.get(cloud_name.lower())
-    if not provider_class:
-        if cloud_name.lower() in PROVIDER_METADATA:
-            raise VMProviderError(
-                f"Provider {cloud_name} is unavailable. "
-                "Check that its optional dependencies are installed."
-            )
-        raise VMProviderError(f"Unsupported cloud provider: {cloud_name}")
+    name_key = cloud_name.lower()
+    provider_class = PROVIDER_MAP.get(name_key)
 
+    if provider_class is None:
+        # Attempt lazy import – if it fails we treat the provider as unavailable.
+        try:
+            provider_class = _load_provider(name_key)
+        except Exception:
+            if name_key in PROVIDER_METADATA:
+                raise VMProviderError(
+                    f"Provider {cloud_name} is unavailable. "
+                    "Check that its optional dependencies are installed."
+                )
+            raise VMProviderError(f"Unsupported cloud provider: {cloud_name}")
+
+    # Retrieve configuration from the global state manager.
     try:
         from cloudmesh.ai.command.vm._shared.context import state
 
-        if state.config:
-            config = state.config
-        else:
-            config = {}
+        config = state.config if state.config else {}
     except Exception:
         config = {}
 
