@@ -729,7 +729,7 @@ class Provider(CloudBaseManager):
             flavor_id = chi.server.get_flavor_id(flavor_name)
             lease.add_flavor_reservation(id=flavor_id, amount=1)
             lease_submitted = True
-            lease.submit(idempotent=True)
+            lease.submit(idempotent=False)
 
             # Ensure the lease exists and is ACTIVE before launching the VM
             self.print(f"Checking/Creating lease for {res_name}...")
@@ -738,6 +738,7 @@ class Provider(CloudBaseManager):
             self.print(
                 f"Lease {res_name} is active (ID: {lease.id}). Proceeding to launch VM..."
             )
+            lease_id = lease.id
 
             # 2. LAUNCH THE VIRTUAL MACHINE INSTANCE
             self.print("Launching server instance...")
@@ -774,62 +775,49 @@ class Provider(CloudBaseManager):
             # -----------------------------------------------------------------
             # Attach lease metadata to the newly created VM.
             # -----------------------------------------------------------------
-            # Historically a failure to write metadata (e.g. because the VM
-            # transitioned to an ``ERROR`` state) caused the whole ``cmx vm
-            # start`` command to abort with a ``VMProviderError``.  In many
-            # scenarios the VM is already unusable, but the lease is still
-            # valid and the user may want to clean it up manually.  Therefore we
-            # now treat metadata‑setting failures as non‑fatal: we log a warning
-            # and continue, leaving the lease preserved for later inspection.
-            try:
-                s.set_metadata_item("cloudmesh_lease_id", str(lease_id))
-                server_metadata_saved = True
-            except Exception as metadata_err:
-                # Use the shared logger for a concise warning – do not abort.
-                from cloudmesh.ai.vm.logger import logger
-                logger.warning(
-                    f"Failed to set lease metadata on VM {vm_name} (ID {server_id}): {metadata_err}. "
-                    f"The lease ({lease_id}) is still active; you may set the metadata manually later."
-                )
+            s.set_metadata_item("cloudmesh_lease_id", str(lease_id))
+            server_metadata_saved = True
 
-            fip_addr = None
+            # -----------------------------------------------------------------
+            # Floating‑IP preparation (selection or creation)
+            # -----------------------------------------------------------------
             if assign_ip:
-                # Select an existing free allocation or explicitly create one.
-                # Record ownership only for allocations created here.
+                # Record existing floating IP IDs to distinguish newly created ones.
                 neutron = chi.network.neutron()
                 existing_fips = neutron.list_floatingips()["floatingips"]
-                floating_ip_ids_before = {
-                    ip["id"] for ip in existing_fips
-                }
+                floating_ip_ids_before = {ip["id"] for ip in existing_fips}
 
+                # Try to reuse an existing, unassigned floating IP.
                 available_ip = next(
-                    (
-                        ip for ip in existing_fips
-                        if ip.get("port_id") is None
-                    ),
+                    (ip for ip in existing_fips if ip.get("port_id") is None),
                     None,
                 )
 
-            if available_ip is None:
-                # No free floating IP was found; create a new one from the public network.
-                from chi.network import PUBLIC_NETWORK, get_network_id
+                # If none are available, attempt to allocate a new one.
+                if available_ip is None:
+                    try:
+                        from chi.network import PUBLIC_NETWORK, get_network_id
 
-                available_ip = neutron.create_floatingip(
-                    {
-                        "floatingip": {
-                            "floating_network_id": get_network_id(
-                                PUBLIC_NETWORK
-                            )
-                        }
-                    }
-                )["floatingip"]
-            # At this point ``available_ip`` is a dict describing the chosen
-            # floating IP (either reused or newly created).  Extract the actual
-            # IP address string for later association.
-            selected_floating_ip = available_ip.get("floating_ip_address")
-            # -----------------------------------------------------------------
-            # Floating‑IP allocation (optional)
-            # -----------------------------------------------------------------
+                        created_ip = neutron.create_floatingip(
+                            {
+                                "floatingip": {
+                                    "floating_network_id": get_network_id(
+                                        PUBLIC_NETWORK
+                                    )
+                                }
+                            }
+                        )["floatingip"]
+                        available_ip = created_ip
+                        # Track the ID of the newly created IP for safe cleanup.
+                        created_floating_ip_id = available_ip.get("id")
+                    except Exception as ip_err:
+                        # Propagate allocation errors as a provider error.
+                        raise VMProviderError(
+                            f"Floating IP allocation failed for VM {vm_name}: {ip_err}"
+                        ) from ip_err
+
+                # Extract the actual IP address string for later association.
+                selected_floating_ip = available_ip.get("floating_ip_address")
             # -----------------------------------------------------------------
             # Floating‑IP allocation (optional)
             # -----------------------------------------------------------------
