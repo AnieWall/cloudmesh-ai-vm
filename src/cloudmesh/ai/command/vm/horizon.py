@@ -1,8 +1,8 @@
 import webbrowser
-
+import os
 import click
 
-from cloudmesh.ai.command._shared.context import vm_options
+from cloudmesh.ai.command._shared.context import vm_options, get_active_provider, state
 
 URL_MAP = {
     "CHI@TACC": "https://chi.tacc.chameleoncloud.org",
@@ -32,24 +32,24 @@ def cmd(
     **kwargs,
 ) -> None:
     """Open the Horizon dashboard for the active cloud provider."""
-    from cloudmesh.ai.command._shared.context import state
-
     # 1. Determine which site to use
     target_site = site
 
     if not target_site:
-        # Try to get the active provider from context
-        active_provider = (
-            ctx.obj.cloud_override
-            or getattr(state.config, "default_cloud", "multipass")
-            or "multipass"
-        )
-
-        if active_provider == "chameleon":
-            # Look up the site in the chameleon config
-            chameleon_config = getattr(state.config, "chameleon", {})
-            target_site = getattr(chameleon_config, "site", None)
-        elif active_provider == "jetstream":
+        # Resolve the active provider using the shared helper. This respects
+        # CLI overrides, the OS_CLOUD environment variable, and the configured
+        # default cloud.
+        provider = get_active_provider(ctx)
+        # Retrieve the provider’s cloud configuration dictionary.
+        cloud_cfg = provider.get_cloud_config(provider.cloud_name)
+        # Prefer an explicit ``site`` entry; fall back to the legacy
+        # ``region_name`` key for backward compatibility. Both typically contain
+        # values such as "KVM@TACC" or "CHI@TACC" that correspond directly to the
+        # keys in ``URL_MAP``.
+        target_site = cloud_cfg.get("site") or cloud_cfg.get("region_name")
+        # Jetstream historically uses a static display name when not otherwise
+        # configured.
+        if provider.cloud_name == "jetstream" and not target_site:
             target_site = "Jetstream"
 
     # 2. Resolve the URL
